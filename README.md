@@ -1,155 +1,257 @@
 # Sentinel Runtime Defense System
 
-**Unified Host-Based Intrusion Detection & Network Defense System (HIDS/NIDS)**
+**Experimental Linux Runtime Security Research**
 
-**Sentinel Runtime** is a kernel-native security architecture designed to bridge the gap between user-space tracing and kernel-space filtering. Unlike legacy HIDS solutions that rely on high-overhead `ptrace` mechanisms, Sentinel utilizes **Seccomp User Notifications** and **eBPF-LSM** hooks to achieve near-native performance while intercepting critical control plane events.
+**Sentinel Runtime** explores process-level security enforcement across userspace and the Linux kernel. It investigates two approaches: **Seccomp User Notifications** for selective syscall interception and **eBPF-LSM** for kernel-side execution policy enforcement.
 
-The system is currently architected to defend against modern Linux threats, specifically targeting "Ghost" I/O (`io_uring`), kernel-resident malware (`bpf` injection), and container escape vectors.
+The project evolved from an earlier `ptrace`-based implementation toward more selective kernel-supported enforcement mechanisms. Its current repository contains two distinct research tracks:
+
+- **M4.0:** Seccomp-BPF interception with a C engine and Python userspace supervisor.
+- **M8.2:** Experimental eBPF-LSM execution enforcement and process-policy inheritance.
+
+These tracks are separate implementations and should not be treated as one fully integrated security system.
 
 > [!NOTE]
-> **Project Status: Active Research (M8.2)**
-> * **M4.0 (Stable):** Seccomp-BPF Architecture.
-> * **M8.2 (Dev):** eBPF-LSM Migration & "The Bloodline" Inheritance Tracking.
-> * **Target:** Research Artifact for CISPA / Saarland University MSc.
-> 
-> 
+> **Project Status: Experimental Research**
+> * **M4.0:** Seccomp user-notification implementation.
+> * **M8.2:** eBPF-LSM execution-policy prototype.
+> * **Focus:** Linux runtime security, syscall enforcement, process isolation and kernel policy mechanisms.
+>
+> This project is a research prototype, not a production-ready HIDS, NIDS or EDR platform.
 
-## Architectural Pivot: Seccomp vs. Ptrace
+## Architectural Evolution: Ptrace to Seccomp
 
-In earlier iterations (v3.x), Sentinel employed a `ptrace` loop that paused every system call, resulting in prohibitive performance overhead. In Milestone 4.0, the architecture pivoted to **Seccomp User Notifications** (`SECCOMP_RET_USER_NOTIF`).
+Earlier iterations used `ptrace` to intercept process system calls. The M4 implementation moved toward **Seccomp User Notifications** (`SECCOMP_RET_USER_NOTIF`), allowing selected system calls to be forwarded to a userspace supervisor while other calls follow the filter's default action.
 
-| Metric | Legacy M3 (Ptrace) | Modern M4 (Seccomp) | Improvement |
-| --- | --- | --- | --- |
-| **Interception Model** | Global Pause (All Syscalls) | Filtered (Critical Events Only) | **Selective** |
-| **Overhead** | ~54x (Context Switching) | ~1.12x (Near Native) | **98% Reduction** |
-| **Throughput** | ~28,000 OPS | ~1,366,558 OPS | **48x Increase** |
-| **Race Conditions** | Vulnerable to TOCTOU | Atomic Mitigation (ADDFD) | **Secure** |
-| **Blind Spots** | `io_uring`, eBPF loading | Hard Blocked / Trapped | **Covered** |
+| Component | Legacy M3 (Ptrace) | M4 (Seccomp) |
+| --- | --- | --- |
+| Interception | Ptrace-based process tracing | Seccomp-BPF filtering |
+| Enforcement | Userspace tracing and decisions | Kernel filter and userspace notification |
+| Inspection | Process-level syscall monitoring | Selected syscall notifications |
+| Policy engine | Python userspace analysis | Python userspace analysis |
+| Performance | Earlier tracing implementation | Requires reproducible evaluation |
 
-> [!IMPORTANT]
-> **Performance Conclusion**
-> For production runtime enforcement, Seccomp provides the necessary performance characteristics while maintaining the ability to inspect critical security boundaries. Sentinel M4 retains **~88% of native throughput** for compute-heavy workloads.
+The M4 implementation also experiments with `SECCOMP_IOCTL_NOTIF_ADDFD` for file-descriptor mediation. Its race-safety properties have not been established, so it should not be considered a verified TOCTOU solution.
 
 ## Core Defense Capabilities
 
-### 1. Anti-Evasion: "Ghost Tunnel" Block
+### 1. Selected `io_uring` Restrictions
 
-* **Threat Vector:** Malware utilizing `io_uring` to perform asynchronous I/O, bypassing standard syscall auditing tools (e.g., "Curing" Rootkit techniques).
-* **Defense Mechanism:** Sentinel enforces a hard block on `io_uring_setup` and `io_uring_enter` at the BPF filter level.
-* **Verdict:** `EPERM` is returned instantly, eliminating this evasion path.
+* **Threat Vector:** Asynchronous I/O through `io_uring` can create visibility gaps for security tools relying exclusively on conventional syscall monitoring.
+* **Defense Mechanism:** The M4 Seccomp-BPF filter denies the selected `io_uring_setup` and `io_uring_enter` system calls.
+* **Current Scope:** These two operations are returned with `EPERM` by the filter.
+* **Limitation:** This is a selected syscall restriction, not comprehensive protection against every asynchronous I/O or kernel-level evasion technique.
 
-### 2. Kernel Integrity: "Invisible Enemy" Trap
+### 2. eBPF System Call Monitoring
 
-* **Threat Vector:** Loading malicious eBPF bytecode to blind security tools or exfiltrate data (e.g., BPFDoor).
-* **Defense Mechanism:** Traps the `bpf()` syscall. The Userspace Supervisor analyzes the load attempt and blocks unauthorized programs before they can attach to kernel hooks.
+* **Threat Vector:** Unauthorized use of the `bpf()` system call to load or manage eBPF objects.
+* **Defense Mechanism:** M4 forwards `bpf()` notifications to the userspace supervisor, which currently denies the notified operation.
+* **Current Scope:** The implementation detects and logs the notified `bpf()` request.
+* **Limitation:** It does not implement comprehensive inspection of loaded BPF programs or prove protection against kernel-resident malware.
 
-### 3. Anti-TOCTOU: Atomic Injection
+### 3. Experimental File Descriptor Mediation
 
-* **Threat Vector:** Container escapes (e.g., CVE-2025-31133) utilizing Time-of-Check-Time-of-Use race conditions during file descriptor passing.
-* **Defense Mechanism:** Sentinel utilizes `SECCOMP_IOCTL_NOTIF_ADDFD`. The Supervisor opens and verifies the file on behalf of the victim process, then injects the safe File Descriptor directly. The victim never handles the path, rendering path-swapping attacks impossible.
+* **Threat Vector:** File-path handling and file-descriptor mediation can expose processes to race conditions.
+* **Defense Mechanism:** M4 contains an experimental path that reads a target process's path argument, attempts to open the file in the supervisor, and uses `SECCOMP_IOCTL_NOTIF_ADDFD` to inject a descriptor.
+* **Current Scope:** A prototype of supervisor-mediated file-descriptor injection.
+* **Limitation:** The implementation has not established race-free path resolution or safe replacement of the target process's original `openat()` operation.
 
-## Performance Benchmarks
+### 4. Process Execution Enforcement
 
-Benchmarks were conducted comparing Sentinel M4 against the previous M3 architecture and a Native Linux baseline.
+* **Threat Vector:** Restricted processes attempting to execute blocked programs.
+* **Defense Mechanism:** M8.2 uses the `lsm/bprm_check_security` hook to check whether a process is restricted and whether the executable's inode is present in the blocklist.
+* **Current Scope:** Execution restrictions for marked processes using a BPF policy map and inode blocklist.
+* **Limitation:** The current implementation focuses on execution checks rather than comprehensive file-system access control.
 
-| Metric | Native Linux (Baseline) | Sentinel M4 (Seccomp) | M3 Legacy (Ptrace) |
-| --- | --- | --- | --- |
-| **Throughput (Fast Path)** | 1,556,510 OPS | 1,366,558 OPS | ~28,000 OPS |
-| **Overhead Impact** | 0% | ~12% | ~5400% |
-| **Inspection Cost** | 0.130s | 2.313s | >10.0s |
+## eBPF-LSM Architecture: M8.2
 
-> [!WARNING]
-> The increased latency (2.3s) on I/O-heavy tasks reflects the cost of **Deep Semantic Inspection** on every file access. This is a deliberate architectural trade-off prioritizing zero-false-positive security over raw I/O speed.
+The M8.2 implementation explores moving selected enforcement decisions into the kernel using eBPF-LSM and BPF maps.
 
-## Roadmap: Evolution to eBPF (M8)
+| Mechanism | Implementation |
+| --- | --- |
+| Execution enforcement | `lsm/bprm_check_security` |
+| Process policy | `sentinel_policy` BPF map |
+| Executable blocklist | `sentinel_inodes` BPF map |
+| Process inheritance | `tp_btf/sched_process_fork` |
+| Process cleanup | `tp_btf/sched_process_exit` |
+| Userspace management | libbpf-based loader |
 
-Sentinel is currently transitioning from Phase 2 (Seccomp/M4) to Phase 3 (eBPF-LSM/M8) to address advanced evasion techniques used by targeted threat actors.
+### The Bloodline: Process-Policy Inheritance
 
-* **M5: "Project Ocular" (Observability Gap) [COMPLETED]**
-* *Problem:* Seccomp lacks deep argument inspection (pointer dereferencing).
-* *Solution:* Introduced eBPF `fentry` hooks for deep argument inspection, replacing Python loggers with C-based BPF ring buffers.
+The implementation uses the `sched_process_fork` tracepoint to propagate a restricted process's policy to its child.
 
+When a restricted parent creates a child process, the child receives a corresponding entry in the policy map. The exit tracepoint removes the associated process entry during process termination.
 
-* **M6: "The Iron Gate" (LSM Migration) [COMPLETED]**
-* *Problem:* Seccomp is strictly syscall-entry based.
-* *Solution:* Migrated enforcement to LSM Hooks (`security_bprm_check`, `security_file_open`). Enforcement now occurs after kernel path resolution.
+This prototype investigates kernel-side policy inheritance without requiring a separate userspace attachment for each child.
 
+### Inode-Based Execution Blocking
 
-* **M7: "The Bloodline" (Inheritance Tracking) [COMPLETED]**
-* *Problem:* Malicious processes rapidly forking to evade supervisor attachment.
-* *Solution:* Implemented Kernel-Space Lineage Tracking using `BPF_MAP_TYPE_HASH` to atomically enforce policy inheritance at `task_alloc`.
+The LSM execution hook obtains the executable's inode and checks it against the `sentinel_inodes` map.
 
+When the current process has an active restriction and the executable inode is present in the blocklist, the hook returns `-EPERM`.
 
-* **M8: "Citadel" (Current Release Candidate) [ACTIVE]**
-* *Focus:* Fileless Malware & Memory Defense.
-* *Features:* Anti-Memfd (hooks `memfd_create`), Anti-LD_PRELOAD injection.
+The current implementation uses inode numbers as identifiers, so it does not provide a globally unique file identity across filesystems.
 
+## Performance Evaluation
 
+The repository contains benchmark utilities and test workloads for examining different parts of Sentinel.
+
+However, the existing benchmark scripts do not establish a reproducible, end-to-end comparison of the full enforcement pipeline against native Linux and the earlier Ptrace implementation.
+
+| Benchmark Component | What It Measures |
+| --- | --- |
+| `scripts/benchmark.py` | Python semantic classification and state-machine execution |
+| `scripts/head_to_head.py` | Host syscall, file, process, network and memory workloads |
+| `src/lsm/run_all_tests.sh` | Build checks, fork workloads and selected enforcement demonstrations |
+| `tests/` | M4 test programs and demonstration scripts |
+
+No system-wide throughput or overhead figures are claimed here until the measurement methodology, enforcement configuration and baseline comparisons can be reproduced.
+
+## Research Roadmap
+
+The next development direction is to strengthen the correctness and completeness of the existing enforcement mechanisms.
+
+* **Seccomp Notification Correctness**
+  * Improve notification handling and target-process argument validation.
+  * Complete the event pipeline between the C engine and Python supervisor.
+  * Validate file-descriptor mediation and race handling.
+
+* **Process and Resource Tracking**
+  * Improve process identity and lifecycle management.
+  * Address descriptor reuse and process inheritance edge cases.
+  * Validate state-machine behavior using complete event sequences.
+
+* **eBPF-LSM Enforcement**
+  * Expand kernel-side enforcement beyond executable inode checks.
+  * Improve policy-map identity and lifecycle handling.
+  * Validate behavior under concurrent process creation and termination.
+
+* **Evaluation**
+  * Establish reproducible native and enforcement-enabled baselines.
+  * Measure syscall latency and workload-specific overhead.
+  * Expand regression testing and adversarial test coverage.
 
 ## Usage (M4.0)
 
-### 1. Build The Engine
+### 1. Build the Engine
 
-Requires `libseccomp-dev`.
+The M4 Makefile builds the Seccomp engine and its test binaries.
+
+Requires GCC and the libseccomp development package.
 
 ```bash
 make clean && make
-
 ```
 
-### 2. Start The Defense Grid
+### 2. Start the Userspace Supervisor
 
-The architecture requires running the Logic Core (Brain) and the Interceptor (Body) simultaneously.
-
-**Terminal 1: The Brain (Logic)**
+**Terminal 1: The Brain (Policy Supervisor)**
 
 ```bash
 python3 src/analysis/brain.py
-
 ```
 
-**Terminal 2: The Body (Interceptor)**
+The supervisor initializes the named pipes used for communication with the C engine.
+
+### 3. Start the Interceptor
+
+**Terminal 2: The Body (Seccomp Engine)**
 
 ```bash
-# Protect a shell (and all its children)
+# Launch a shell under the Seccomp filter
 sudo ./bin/sentinel /bin/bash
-
 ```
+
+The launched process is subject to the installed Seccomp filter. Only the system calls selected by the filter are forwarded for userspace notification.
+
+## Usage (M8.2)
+
+The eBPF-LSM implementation has a separate build system.
+
+```bash
+cd src/lsm
+make
+```
+
+Start the loader:
+
+```bash
+sudo ./sentinel_loader
+```
+
+Mark a process for the execution policy:
+
+```bash
+sudo ./sentinel_loader mark <PID>
+```
+
+Display currently restricted processes:
+
+```bash
+sudo ./sentinel_loader show
+```
+
+This implementation requires a compatible Linux kernel with BPF-LSM and BTF support, along with the Clang/LLVM and libbpf toolchain.
 
 ## Repository Structure
 
 ```text
 sentinel-runtime/
-├── bin/                    # Compiled Binaries (M4)
 ├── src/
-│   ├── engine/             # [C] Seccomp Interceptor (M4)
-│   │   ├── main.c          # Seccomp-BPF & ADDFD Logic
-│   │   └── fdmap.c         # File Descriptor Tracking
-│   ├── analysis/           # [Python] Semantic Supervisor
-│   │   ├── brain.py        # Decision Core
-│   │   └── semantic.py     # Path Classification
-│   └── lsm/                # [C/BPF] eBPF-LSM Engine (M8)
-│       ├── sentinel_lsm.c  # BPF Program (Exec/Fork/GC)
-│       └── tests/          # Red Team Tools (Torture/Jailbreak)
-├── docs/
-│   └── MITRE_MAPPING.md    # ATT&CK Framework Alignment
-└── benchmarks/             # Performance Data
-
+│   ├── engine/             # [C] Seccomp notification engine
+│   │   ├── main.c          # Filter and notification handling
+│   │   ├── fdmap.c         # File descriptor tracking
+│   │   └── logger.c        # Logging
+│   │
+│   ├── analysis/           # [Python] Userspace supervisor
+│   │   ├── brain.py        # Policy decision logic
+│   │   ├── semantic.py     # Path classification
+│   │   └── state_machine.py
+│   │
+│   └── lsm/                # [C/BPF] eBPF-LSM prototype
+│       ├── sentinel_lsm.c  # Execution and process policy hooks
+│       ├── sentinel_loader.c
+│       ├── Makefile
+│       └── tests/          # LSM test programs
+│
+├── tests/                  # M4 tests and demonstrations
+├── benchmarks/             # Benchmark workloads
+├── scripts/                # Benchmark and utility scripts
+├── docs/                   # Research documentation
+├── LICENSE
+├── CITATION.cff
+└── Makefile
 ```
+
+## Scope and Limitations
+
+Sentinel Runtime is an experimental systems-security project. Its current implementations demonstrate selected kernel enforcement mechanisms, but several capabilities remain incomplete.
+
+* M4 and M8.2 are independent research tracks rather than one integrated runtime.
+* The M4 notification filter and userspace supervisor do not yet implement every event expected by the Python state machine. In particular, the read/write and network data-flow path is incomplete.
+* The M4 filter is currently specific to the x86-64 audit architecture.
+* The `connect()` notification is present in the filter, but the current C event dispatcher does not forward it to the supervisor as a handled policy event.
+* The ADDFD implementation is experimental and has not been validated as a race-free file-opening mechanism.
+* M8.2 currently implements restricted-process execution checks, fork inheritance and exit cleanup. It does not implement the broader LSM coverage described in earlier roadmap claims.
+* The inode-only blocklist can produce identity ambiguity across filesystems.
+* The existing benchmark scripts do not yet provide a reproducible whole-system security-performance evaluation.
+
+These limitations define the current research boundary and should be considered when building, testing or extending the project.
 
 ## Citation
 
 ```bibtex
 @software{sentinel2026,
   author      = {Nevin Shine},
-  title       = {Sentinel M4: Kernel Supervision via Seccomp User Notification},
+  title       = {Sentinel Runtime: Linux Runtime Security Research},
   year        = {2026},
-  version     = {V4.0.0},
-  institution = {Research Artifact},
+  version     = {M4.0 / M8.2 Research Prototype},
   url         = {https://github.com/nevinshine/sentinel-runtime}
 }
-
 ```
+
 ---
 
-Nevin Shine (System Security Student) @ 2026
+**Nevin Shine**  
+Linux Kernel & Operating System Security Research  
+[GitHub](https://github.com/nevinshine) · [Sentinel Runtime](https://github.com/nevinshine/sentinel-runtime)
